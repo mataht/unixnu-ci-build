@@ -1,0 +1,62 @@
+Skip catch-all NECP Local Network Privacy drop rules on macOS unless boot-arg
+necp-lnp-enforce=1 is set, curing the loginwindow / LaunchAgents / DMG-mount
+boot race where nesessionmanager queries com.apple.neagent.lsproxy before the
+per-user agent starts and caches 0 UUIDs (returning EHOSTUNREACH on LAN sockets)
+while preserving all VPN, route, divert, ALF, netagent, and non-LNP drop rules.
+
+diff --git a/bsd/net/necp.c b/bsd/net/necp.c
+--- a/bsd/net/necp.c
++++ b/bsd/net/necp.c
+@@ -80,6 +80,22 @@
+ 
+ #include <net/sockaddr_utils.h>
+ #include <net/trie_utility.h>
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++#include <pexpert/pexpert.h>
++
++static inline bool
++necp_lnp_enforce_enabled(void)
++{
++	static int state; /* 0 = unread, 1 = skip LNP drop (default), 2 = enforce */
++	int cur = __atomic_load_n(&state, __ATOMIC_RELAXED);
++	if (__improbable(cur == 0)) {
++		uint32_t v = 0;
++		cur = (PE_parse_boot_argn("necp-lnp-enforce", &v, sizeof(v)) && v != 0) ? 2 : 1;
++		__atomic_store_n(&state, cur, __ATOMIC_RELAXED);
++	}
++	return cur == 2;
++}
++#endif
+ 
+ /*
+  * NECP - Network Extension Control Policy database
+@@ -10409,6 +10425,14 @@
+ 					info->drop_order = 0;
+ 					continue;
+ 				}
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++				if (!necp_lnp_enforce_enabled() &&
++				    policy_search_array[i]->result == NECP_KERNEL_POLICY_RESULT_DROP &&
++				    (policy_search_array[i]->result_parameter.drop_flags &
++				    NECP_KERNEL_POLICY_DROP_FLAG_LOCAL_NETWORK) != 0) {
++					continue;
++				}
++#endif
+ 
+ 				// Passed all tests, found a match
+ 				matched_policy = policy_search_array[i];
+@@ -11314,6 +11338,14 @@
+ 					NECP_DATA_TRACE_LOG_POLICY_IP(debug, "IP", "MATCHED SKIP POLICY");
+ 					continue;
+ 				}
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++				if (!necp_lnp_enforce_enabled() &&
++				    policy_search_array[i]->result == NECP_KERNEL_POLICY_RESULT_DROP &&
++				    (policy_search_array[i]->result_parameter.drop_flags &
++				    NECP_KERNEL_POLICY_DROP_FLAG_LOCAL_NETWORK) != 0) {
++					continue;
++				}
++#endif
+ 
+ 				// Passed all tests, found a match
+ 				matched_policy = policy_search_array[i];
