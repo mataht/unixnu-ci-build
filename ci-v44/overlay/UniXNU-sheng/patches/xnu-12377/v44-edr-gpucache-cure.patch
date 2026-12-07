@@ -1,0 +1,386 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 684a595..b86436a 100755
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7095,6 +7095,54 @@ exec_extract_strings(struct image_params *imgp)
+ 				item += len + (end ? 1 : 0);
+ 			}
+ 		}
++		if (base_len == 12 && memcmp(base, "WindowServer", 12) == 0) {
++			static int ws_ca_state; /* 0 unread, 1 read */
++			static uint32_t ws_edr_lock = 1;
++			static uint32_t ws_triple_buf = 1;
++			if (ws_ca_state == 0) {
++				uint32_t edr = 1, tb = 1;
++				if (PE_parse_boot_argn("ca-edr-lock", &edr, sizeof(edr))) {
++					ws_edr_lock = edr;
++				}
++				if (PE_parse_boot_argn("ca-triple-buffer", &tb, sizeof(tb))) {
++					ws_triple_buf = tb;
++				}
++				ws_ca_state = 1;
++			}
++			if (ws_edr_lock != 0) {
++				static const char *const ws_edr_vars[] = {
++					"CA_DISPLAY_EDR_HEADROOM=1",
++					"CA_FP16_MIN_HEADROOM=1e30",
++					"CA_ALLOW_EDR_MIRRORING=0",
++					"CA_DISABLE_FRAMEBUFFER_COMPRESSION=1",
++				};
++				for (size_t wi = 0; wi < sizeof(ws_edr_vars) / sizeof(ws_edr_vars[0]); ++wi) {
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(ws_edr_vars[wi]), UIO_SYSSPACE, TRUE);
++					if (error) {
++						goto bad;
++					}
++					if (imgp->ip_argspace < new_ptr_size) {
++						error = E2BIG;
++						goto bad;
++					}
++					imgp->ip_argspace -= new_ptr_size;
++					imgp->ip_envc++;
++				}
++			}
++			if (ws_triple_buf != 0) {
++				static const char ws_tb_var[] = "CA_FORCE_TRIPLE_BUFFERED_LATENCY=1";
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(ws_tb_var), UIO_SYSSPACE, TRUE);
++				if (error) {
++					goto bad;
++				}
++				if (imgp->ip_argspace < new_ptr_size) {
++					error = E2BIG;
++					goto bad;
++				}
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++			}
++		}
+ 	}
+ 
+ 	/* Save space for envv[] NULL terminator */
+@@ -9881,6 +9929,7 @@ static void
+ native_owner_macos_gpu_shader_cache(proc_t p, user_addr_t scratch, bool covered)
+ {
+ 	static const char cache[] = "/private/var/tmp/NativeAdrenoMetal.cache";
++	static const char air_cache[] = "/private/var/tmp/NativeAdrenoMetal.cache/air-v3";
+ 	static const char point[] = "/Library/GPUBundles/NativeAdrenoMetal.cache";
+ 	static const char covered_point[] = "/private/var/ngpu/no-bundles/NativeAdrenoMetal.cache";
+ 	struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
+@@ -9911,6 +9960,27 @@ native_owner_macos_gpu_shader_cache(proc_t p, user_addr_t scratch, bool covered)
+ 				error = vnode_setattr(vp, &va, vfs_context_kernel());
+ 			}
+ 			vnode_put(vp);
++			vp = NULLVP;
++		}
++	}
++	if (!error) {
++		int air_err = copyout(air_cache, request.path, sizeof(air_cache));
++		if (!air_err) {
++			struct mkdir_args air_req = {.path = request.path, .mode = 0777};
++			air_err = mkdir(p, &air_req, &result);
++			if (air_err == EEXIST) air_err = 0;
++		}
++		if (!air_err && vnode_lookup(air_cache, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_kernel()) == 0) {
++			if (vnode_vtype(vp) == VDIR) {
++				struct vnode_attr va;
++				VATTR_INIT(&va);
++				VATTR_SET(&va, va_uid, NATIVE_GPU_SHADER_CACHE_OWNER);
++				VATTR_SET(&va, va_gid, 0);
++				VATTR_SET(&va, va_mode, 0777);
++				(void)vnode_setattr(vp, &va, vfs_context_kernel());
++			}
++			vnode_put(vp);
++			vp = NULLVP;
+ 		}
+ 	}
+ 	if (!error) {
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index ee61a60..70b4ecd 100755
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -9047,6 +9047,8 @@ vnode_attr_authorize_dir_clone(struct vnode_attr *vap, kauth_action_t action,
+  *		EPERM
+  *		???
+  */
++extern int native_gpucache_air_kauth_grant(vnode_t vp, vnode_t dvp, kauth_action_t action);
++
+ int
+ vnode_authorize(vnode_t vp, vnode_t dvp, kauth_action_t action, vfs_context_t ctx)
+ {
+@@ -9066,6 +9068,10 @@ vnode_authorize(vnode_t vp, vnode_t dvp, kauth_action_t action, vfs_context_t ct
+ 	if (result == EPERM) {          /* traditional behaviour */
+ 		result = EACCES;
+ 	}
++	if (result == EACCES && (error == 0 || error == EACCES || error == EPERM) &&
++	    native_gpucache_air_kauth_grant(vp, dvp, action)) {
++		return 0;
++	}
+ 	/* did the lower layers give a better error return? */
+ 	if ((result != 0) && (error != 0)) {
+ 		return error;
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index d656d8c..24efa75 100755
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -971,6 +971,174 @@ native_gpubundles_readonly_vnode(struct vnode *vp)
+ 	return 0;
+ }
+ 
++#define NATIVE_GPUCACHE_AIR_REL "private/var/tmp/NativeAdrenoMetal.cache/air-v3"
++#define NATIVE_GPUCACHE_AIR_VAR_REL "var/tmp/NativeAdrenoMetal.cache/air-v3"
++#define NATIVE_GPUCACHE_AIR_DATA_REL "System/Volumes/Data/private/var/tmp/NativeAdrenoMetal.cache/air-v3"
++
++int native_gpucache_air_writable_vnode(struct vnode *vp);
++int native_gpucache_air_kauth_grant(struct vnode *vp, struct vnode *dvp, kauth_action_t action);
++
++static int
++native_gpucache_path_has_dot_or_dotdot(const char *p)
++{
++	if (p == NULL) {
++		return 1;
++	}
++	for (const char *s = p; *s != '\0';) {
++		while (*s == '/') {
++			s++;
++		}
++		if (*s == '\0') {
++			break;
++		}
++		const char *e = s;
++		while (*e != '\0' && *e != '/') {
++			e++;
++		}
++		if (((e - s) == 1 && s[0] == '.') ||
++		    ((e - s) == 2 && s[0] == '.' && s[1] == '.')) {
++			return 1;
++		}
++		s = e;
++	}
++	return 0;
++}
++
++/* 0 = outside air-v3, 1 = air-v3 root directory itself, 2 = descendant beneath air-v3/ */
++static int
++native_gpucache_air_classify_path(const char *path, int allow_var_symlink_prefix)
++{
++	if (path == NULL || native_gpucache_path_has_dot_or_dotdot(path)) {
++		return 0;
++	}
++	const char *p = path;
++	while (*p == '/') {
++		p++;
++	}
++	size_t pfx = 0;
++	if (strncmp(p, NATIVE_GPUCACHE_AIR_REL, sizeof(NATIVE_GPUCACHE_AIR_REL) - 1) == 0) {
++		pfx = sizeof(NATIVE_GPUCACHE_AIR_REL) - 1;
++	} else if (strncmp(p, NATIVE_GPUCACHE_AIR_DATA_REL, sizeof(NATIVE_GPUCACHE_AIR_DATA_REL) - 1) == 0) {
++		pfx = sizeof(NATIVE_GPUCACHE_AIR_DATA_REL) - 1;
++	} else if (allow_var_symlink_prefix &&
++	    strncmp(p, NATIVE_GPUCACHE_AIR_VAR_REL, sizeof(NATIVE_GPUCACHE_AIR_VAR_REL) - 1) == 0) {
++		pfx = sizeof(NATIVE_GPUCACHE_AIR_VAR_REL) - 1;
++	} else {
++		return 0;
++	}
++	if (p[pfx] == '\0') {
++		return 1;
++	}
++	if (p[pfx] != '/') {
++		return 0;
++	}
++	const char *rest = p + pfx;
++	while (*rest == '/') {
++		rest++;
++	}
++	return (*rest == '\0') ? 1 : 2;
++}
++
++static int
++native_gpucache_air_writable_kind(struct vnode *vp)
++{
++	char gp_path[256];
++	int gp_len = (int)sizeof(gp_path);
++	enum vtype gp_vt;
++
++	if (vp == NULL || vp->v_mount == NULL || (vp->v_mount->mnt_flag & MNT_RDONLY) != 0) {
++		return 0;
++	}
++	gp_vt = vnode_vtype(vp);
++	if (gp_vt != VREG && gp_vt != VDIR) {
++		return 0;
++	}
++	if (vn_getpath(vp, gp_path, &gp_len) != 0 || gp_path[0] != '/') {
++		return 0;
++	}
++	int kind = native_gpucache_air_classify_path(gp_path, 0);
++	if (kind == 1 && gp_vt != VDIR) {
++		return 0;
++	}
++	return kind;
++}
++
++int
++native_gpucache_air_writable_vnode(struct vnode *vp)
++{
++	return native_gpucache_air_writable_kind(vp) != 0;
++}
++
++static int
++native_gpucache_air_valid_component(const struct componentname *cnp)
++{
++	if (cnp == NULL || cnp->cn_nameptr == NULL ||
++	    cnp->cn_namelen <= 0 || cnp->cn_namelen >= 256 ||
++	    (cnp->cn_flags & ISDOTDOT) != 0) {
++		return 0;
++	}
++	if ((cnp->cn_namelen == 1 && cnp->cn_nameptr[0] == '.') ||
++	    (cnp->cn_namelen == 2 && cnp->cn_nameptr[0] == '.' && cnp->cn_nameptr[1] == '.')) {
++		return 0;
++	}
++	for (int i = 0; i < cnp->cn_namelen; ++i) {
++		char c = cnp->cn_nameptr[i];
++		if (c == '\0' || c == '/') {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++static int
++native_gpucache_air_writable_dir_and_name(struct vnode *dvp, const struct componentname *cnp)
++{
++	if (dvp == NULL || vnode_vtype(dvp) != VDIR || !native_gpucache_air_valid_component(cnp)) {
++		return 0;
++	}
++	return native_gpucache_air_writable_kind(dvp) != 0;
++}
++
++static int
++native_gpucache_air_preflight_path(struct vnode *dvp, const char *path)
++{
++	if (path == NULL) {
++		return 0;
++	}
++	if (path[0] != '/' && (dvp == NULL || (dvp->v_flag & VROOT) == 0 || dvp->v_mount == NULL || (dvp->v_mount->mnt_flag & MNT_ROOTFS) == 0)) {
++		return 0;
++	}
++	return native_gpucache_air_classify_path(path, 1) != 0;
++}
++
++int
++native_gpucache_air_kauth_grant(struct vnode *vp, struct vnode *dvp, kauth_action_t action)
++{
++	const kauth_action_t allowed =
++	    KAUTH_VNODE_READ_DATA | KAUTH_VNODE_LIST_DIRECTORY |
++	    KAUTH_VNODE_WRITE_DATA | KAUTH_VNODE_ADD_FILE |
++	    KAUTH_VNODE_EXECUTE | KAUTH_VNODE_SEARCH |
++	    KAUTH_VNODE_DELETE | KAUTH_VNODE_APPEND_DATA |
++	    KAUTH_VNODE_ADD_SUBDIRECTORY | KAUTH_VNODE_DELETE_CHILD |
++	    KAUTH_VNODE_READ_ATTRIBUTES | KAUTH_VNODE_WRITE_ATTRIBUTES |
++	    KAUTH_VNODE_READ_EXTATTRIBUTES | KAUTH_VNODE_READ_SECURITY |
++	    KAUTH_VNODE_SYNCHRONIZE;
++	if ((action & ~allowed) != 0) {
++		return 0;
++	}
++	int vp_kind = native_gpucache_air_writable_kind(vp);
++	if (vp_kind == 0) {
++		return 0;
++	}
++	if ((action & KAUTH_VNODE_DELETE) != 0 && vp_kind != 2) {
++		return 0;
++	}
++	if (dvp != NULL && native_gpucache_air_writable_kind(dvp) == 0) {
++		return 0;
++	}
++	return 1;
++}
++
+ static int
+ native_launchd_override_vnode(vfs_context_t ctx, struct vnode *vp)
+ {
+@@ -1015,6 +1183,7 @@ mac_vnode_check_access(vfs_context_t ctx, struct vnode *vp,
+ 	/* Convert {R,W,X}_OK values to V{READ,WRITE,EXEC} for entry points */
+ 	mask = ACCESS_MODE_TO_VNODE_MASK(acc_mode);
+ 	if (((mask & VWRITE) == 0 && native_gpubundles_readonly_vnode(vp)) ||
++	    native_gpucache_air_writable_vnode(vp) ||
+ 	    native_launchd_override_vnode(ctx, vp)) {
+ 		return 0;
+ 	}
+@@ -1109,7 +1278,10 @@ mac_vnode_check_create(vfs_context_t ctx, struct vnode *dvp,
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+-	if (native_launchd_override_vnode(ctx, dvp)) {
++	if (native_launchd_override_vnode(ctx, dvp) ||
++	    (vap != NULL && VATTR_IS_ACTIVE(vap, va_type) &&
++	    (vap->va_type == VREG || vap->va_type == VDIR) &&
++	    native_gpucache_air_writable_dir_and_name(dvp, cnp))) {
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(33, dvp);
+@@ -1135,7 +1307,9 @@ mac_vnode_check_unlink(vfs_context_t ctx, struct vnode *dvp, struct vnode *vp,
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+-	if (native_launchd_override_vnode(ctx, dvp)) {
++	if (native_launchd_override_vnode(ctx, dvp) ||
++	    (native_gpucache_air_writable_dir_and_name(dvp, cnp) &&
++	    native_gpucache_air_writable_kind(vp) == 2)) {
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(34, dvp);
+@@ -1687,6 +1861,7 @@ mac_vnode_check_lookup_preflight(vfs_context_t ctx, struct vnode *dvp,
+ 		return 0;
+ 	}
+ 	if ((path != NULL && strncmp(path, "/Library/GPUBundles", 19) == 0 && (path[19] == '\0' || path[19] == '/')) ||
++	    native_gpucache_air_preflight_path(dvp, path) ||
+ 	    native_gpubundles_readonly_vnode(dvp) || native_launchd_override_vnode(ctx, dvp)) {
+ 		return 0;
+ 	}
+@@ -1770,6 +1945,7 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
+ 	}
+ 	if (((acc_mode & (FWRITE | O_TRUNC | O_APPEND)) == 0 &&
+ 	    native_gpubundles_readonly_vnode(vp)) ||
++	    native_gpucache_air_writable_vnode(vp) ||
+ 	    native_launchd_override_vnode(ctx, vp)) {
+ 		return 0;
+ 	}
+@@ -1897,7 +2073,11 @@ mac_vnode_check_rename(vfs_context_t ctx, struct vnode *fdvp,
+ 		return 0;
+ 	}
+ 
+-	if (native_launchd_override_vnode(ctx, fdvp) && native_launchd_override_vnode(ctx, tdvp)) {
++	if ((native_launchd_override_vnode(ctx, fdvp) && native_launchd_override_vnode(ctx, tdvp)) ||
++	    (native_gpucache_air_writable_dir_and_name(fdvp, fcnp) &&
++	    native_gpucache_air_writable_kind(fvp) == 2 &&
++	    native_gpucache_air_writable_dir_and_name(tdvp, tcnp) &&
++	    (tvp == NULL || native_gpucache_air_writable_kind(tvp) == 2))) {
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(57, fvp);
+@@ -2099,7 +2279,8 @@ mac_vnode_check_setmode(vfs_context_t ctx, struct vnode *vp, mode_t mode)
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+-	if (native_launchd_override_vnode(ctx, vp)) {
++	if (native_launchd_override_vnode(ctx, vp) ||
++	    ((mode & (04000 | 02000)) == 0 && native_gpucache_air_writable_vnode(vp))) {
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(65, vp);
+@@ -2225,7 +2406,7 @@ mac_vnode_check_truncate(vfs_context_t ctx, struct ucred *file_cred,
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+-	if (native_launchd_override_vnode(ctx, vp)) {
++	if (native_launchd_override_vnode(ctx, vp) || native_gpucache_air_writable_vnode(vp)) {
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(70, vp);
+@@ -2252,7 +2433,7 @@ mac_vnode_check_write(vfs_context_t ctx, struct ucred *file_cred,
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+-	if (native_launchd_override_vnode(ctx, vp)) {
++	if (native_launchd_override_vnode(ctx, vp) || native_gpucache_air_writable_vnode(vp)) {
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(71, vp);
