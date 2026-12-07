@@ -1,0 +1,189 @@
+name: macos27-v45
+
+on:
+  push:
+    branches:
+      - ci/macos27-v45-01
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos27-v45-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - name: Check out V45 overlay
+        uses: actions/checkout@v4
+        with:
+          path: repo
+          persist-credentials: false
+
+      - name: Check out UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0ae5817064e64896e2bdb1b73ec5bbce6d7d68ff
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out UniXNU-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 632d260efe314b07a481d260367b4d4984a2c4b2
+          path: UniXNU-sheng
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: e6fc48081f8ccf01c17d11fe4aabb98128549158
+          path: NativeMetal
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Pin driver submodules
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          pins = json.loads(pathlib.Path('repo/ci-v45/overlay-manifest.json').read_text())['submodules']
+          for rel, sha in sorted(pins.items()):
+              cur = subprocess.check_output(['git', '-C', rel, 'rev-parse', 'HEAD'], text=True).strip()
+              if cur != sha:
+                  subprocess.run(['git', '-C', rel, 'fetch', '--depth=1', 'origin', sha], check=True)
+                  subprocess.run(['git', '-C', rel, 'checkout', '-q', '--detach', '-f', 'FETCH_HEAD'], check=True)
+                  subprocess.run(['git', '-C', rel, 'clean', '-fdx', '-q'], check=True)
+              print(f'Pinned {rel} @ {sha[:12]}')
+          PY
+
+      - name: Select Xcode toolchain & Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Configure DEVELOPER_DIR on macos-26
+        run: |
+          DEV_DIR=""
+          for cand in /Applications/Xcode_27*.app/Contents/Developer /Applications/Xcode_26.6.app/Contents/Developer; do
+            if [ -d "$cand" ]; then
+              DEV_DIR="$cand"
+              break
+            fi
+          done
+          if [ -z "$DEV_DIR" ]; then
+            DEV_DIR="$(ls -d /Applications/Xcode_*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -n "$DEV_DIR" ] && [ -d "$DEV_DIR" ]; then
+            echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+            sudo xcode-select -s "$DEV_DIR" || true
+          fi
+          DEVELOPER_DIR="${DEV_DIR:-}" xcodebuild -version
+          DEVELOPER_DIR="${DEV_DIR:-}" xcrun --sdk macosx --show-sdk-version
+          DEVELOPER_DIR="${DEV_DIR:-}" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XNU, Mesa, shader, & Rust 1.98.0 build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install meson dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef zstd
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          MESON_PREFIX="$(brew --prefix meson 2>/dev/null || true)"
+          if [ -n "$MESON_PREFIX" ] && [ -d "$MESON_PREFIX/bin" ]; then
+            echo "$MESON_PREFIX/bin" >> "$GITHUB_PATH"
+          fi
+          RUSTUP_BIN="/opt/homebrew/opt/rustup/bin/rustup"
+          if [ ! -x "$RUSTUP_BIN" ]; then RUSTUP_BIN="$(command -v rustup)"; fi
+          "$RUSTUP_BIN" toolchain install 1.98.0 --profile minimal --component rust-src
+
+      - name: Restore Cargo, Metal bridge, & upstream driver feeds cache
+        id: feeds-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            UniXNU/out/feeds
+            UniXNU-sheng/.cache/firmware
+            UniXNU-sheng/drivers/Ath12kWifi/deps
+            UniXNU-sheng/drivers/QcomIris/deps
+            UniXNU-sheng/drivers/QcaBluetooth/out/linux
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/mesa-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
+          key: unixnu-public-v45-gpu-feeds-v1-0ae58170-632d260e
+          restore-keys: |
+            unixnu-public-v45-gpu-feeds-v1-
+            unixnu-public-v44-gpu-feeds-v1-
+            unixnu-public-v43-gpu-feeds-v1-
+            unixnu-public-v42-gpu-feeds-v1-
+
+      - name: Restore NativeMetal V2 & Mesa compiler archives cache
+        id: v2-mesa-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            NativeMetal/target
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu
+          key: unixnu-public-v45-v2-mesa-v1-e6fc4808
+          restore-keys: |
+            unixnu-public-v45-v2-mesa-v1-
+            unixnu-public-v44-v2-mesa-v1-
+            unixnu-public-v43-v2-mesa-v1-
+
+      - name: Build V45 NativeAdrenoMetalV2, V1 fallback, & kernel.macho
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          OWNER_DATA_VOLUME_UUID: ${{ secrets.OWNER_DATA_VOLUME_UUID }}
+        run: |
+          python3 repo/ci-v45/ci_build_v45.py
+
+      - name: Save Cargo, Metal bridge, & upstream driver feeds cache
+        if: always() && steps.feeds-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            UniXNU/out/feeds
+            UniXNU-sheng/.cache/firmware
+            UniXNU-sheng/drivers/Ath12kWifi/deps
+            UniXNU-sheng/drivers/QcomIris/deps
+            UniXNU-sheng/drivers/QcaBluetooth/out/linux
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/mesa-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
+          key: unixnu-public-v45-gpu-feeds-v1-0ae58170-632d260e
+
+      - name: Save NativeMetal V2 & Mesa compiler archives cache
+        if: always() && steps.v2-mesa-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            NativeMetal/target
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu
+          key: unixnu-public-v45-v2-mesa-v1-e6fc4808
+
+      - name: Upload encrypted V45 stage archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: v45-ci-stage-encrypted
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            v45-ci-stage.tar.gz.enc
+            v45-ci-meta.json
