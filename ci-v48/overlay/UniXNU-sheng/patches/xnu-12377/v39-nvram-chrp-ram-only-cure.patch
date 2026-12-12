@@ -1,0 +1,31 @@
+diff --git a/iokit/Kernel/IONVRAMCHRPHandler.cpp b/iokit/Kernel/IONVRAMCHRPHandler.cpp
+index ec1e842..99b0d7f 100644
+--- a/iokit/Kernel/IONVRAMCHRPHandler.cpp
++++ b/iokit/Kernel/IONVRAMCHRPHandler.cpp
+@@ -325,8 +325,7 @@ exit:
+ }
+ 
+ IONVRAMCHRPHandler::IONVRAMCHRPHandler() :
+-	_commonPartitionSize(0x800),
+-	_systemPartitionSize(0x800)
++	_commonPartitionSize(0x800)
+ {
+ }
+ 
+@@ -507,11 +506,13 @@ IONVRAMCHRPHandler::unserializeVariables(void)
+ 
+ 	for (regionIndex = 0; regionIndex < ARRAY_SIZE(variableRegions); regionIndex++) {
+ 		currentRegion = &variableRegions[regionIndex];
+-		const uint8_t * imageData = _nvramImage + currentRegion->offset;
+-
+-		if (currentRegion->size == 0) {
++		if (_nvramImage == nullptr || currentRegion->size == 0 ||
++		    currentRegion->offset == 0xFFFFFFFFU ||
++		    currentRegion->offset >= _bankSize ||
++		    currentRegion->size > (_bankSize - currentRegion->offset)) {
+ 			continue;
+ 		}
++		const uint8_t * imageData = _nvramImage + currentRegion->offset;
+ 
+ 		DEBUG_INFO("region = %d\n", currentRegion->type);
+ 		cnt = 0;
