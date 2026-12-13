@@ -1,0 +1,15 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index ec3d54d..c1e7f47 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7612,8 +7612,8 @@ bad:
+ static TUNABLE_STR(native_deny_exec, 2048, "deny-exec",
+     "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,seputil,lskdd,fairplayd,"
+     "modelcatalogd,mediaanalysisd,photoanalysisd,spindump,tailspind,ReportMemoryException,"
+-    "duetexpertd,intelligenceflowd,intelligenceplatformd,intelligencecontextd,intelligencetasksd,"
+-    "siriknowledged,siriinferenced,knowledge-agent,PerfPowerServices,PerfPowerServicesExtended,coreduetd,BackgroundShortcutRunner,STExtractionService.privileged,softwareupdated,mobileassetd,Install-in-Progress,amsengagementd,SoftwareUpdateNotificationManager,assetsubscriptiond,assistantd,assistant_service,audiomxd,SiriTTSTrainingAgent,parsec-fbf,CacheDeleteExtension");
++    "intelligenceflowd,intelligenceplatformd,intelligencecontextd,intelligencetasksd,"
++    "siriknowledged,siriinferenced,PerfPowerServices,PerfPowerServicesExtended,BackgroundShortcutRunner,STExtractionService.privileged,softwareupdated,mobileassetd,Install-in-Progress,amsengagementd,SoftwareUpdateNotificationManager,assetsubscriptiond,assistantd,assistant_service,audiomxd,SiriTTSTrainingAgent,parsec-fbf,CacheDeleteExtension");
+ static bool
+ native_exec_denied(struct vnode *vp)
+ {
