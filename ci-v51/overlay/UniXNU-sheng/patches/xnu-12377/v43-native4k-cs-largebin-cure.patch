@@ -1,0 +1,95 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7612,7 +7612,7 @@ static TUNABLE_STR(native_deny_exec, 2048, "deny-exec",
+     "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,seputil,lskdd,fairplayd,"
+     "modelcatalogd,mediaanalysisd,photoanalysisd,spindump,tailspind,ReportMemoryException,"
+     "intelligenceflowd,intelligenceplatformd,intelligencecontextd,intelligencetasksd,"
+-    "siriknowledged,siriinferenced,PerfPowerServices,PerfPowerServicesExtended,BackgroundShortcutRunner,STExtractionService.privileged,softwareupdated,mobileassetd,Install-in-Progress,amsengagementd,SoftwareUpdateNotificationManager,assetsubscriptiond,assistantd,assistant_service,audiomxd,SiriTTSTrainingAgent,parsec-fbf,CacheDeleteExtension");
++    "siriknowledged,siriinferenced,PerfPowerServices,PerfPowerServicesExtended,BackgroundShortcutRunner,STExtractionService.privileged,softwareupdated,mobileassetd,Install-in-Progress,amsengagementd,SoftwareUpdateNotificationManager,assetsubscriptiond,assistantd,assistant_service,audiomxd,SiriTTSTrainingAgent,parsec-fbf,CacheDeleteExtension,/usr/libexec/wifip2pd");
+ static bool
+ native_exec_denied(struct vnode *vp)
+ {
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -6087,6 +6087,34 @@ cs_native4k_helper(void *arg, wait_result_t wres __unused)
+ 	thread_terminate(current_thread());
+ }
+ 
++static int
++cs_native4k_check_cd(const CS_CodeDirectory *cd, uint64_t *limit_out)
++{
++	if ((ntohl(cd->version) >= CS_SUPPORTSSCATTER) && ntohl(cd->scatterOffset)) {
++		const uint32_t sc_off = ntohl(cd->scatterOffset);
++		const uint32_t cd_len = ntohl(cd->length);
++		if (sc_off < offsetof(CS_CodeDirectory, scatterOffset) + sizeof(uint32_t) ||
++		    cd_len < sc_off || cd_len - sc_off < 2 * sizeof(SC_Scatter)) {
++			return ENOTSUP;
++		}
++		const SC_Scatter *sc = (const SC_Scatter *)((const uint8_t *)cd + sc_off);
++		if (ntohl(sc[0].count) == 0 || ntohl(sc[0].base) != 0 || ntohl(sc[1].count) != 0) {
++			return ENOTSUP;
++		}
++	}
++	const uint32_t lim32 = ntohl(cd->codeLimit);
++	const uint64_t lim64 = (ntohl(cd->version) >= CS_SUPPORTSCODELIMIT64) ? ntohll(cd->codeLimit64) : 0;
++	if (lim64 != 0 && lim32 != 0 && lim32 != UINT32_MAX && lim64 != (uint64_t)lim32) {
++		return ENOTSUP;
++	}
++	const uint64_t limit = lim64 ? lim64 : (uint64_t)lim32;
++	if (limit == 0 || (uint64_t)ntohl(cd->nCodeSlots) < ((limit + 16383ULL) >> 14)) {
++		return ENOTSUP;
++	}
++	*limit_out = limit;
++	return 0;
++}
++
+ __attribute__((noinline))
+ static int
+ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+@@ -6105,14 +6133,8 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 	if (PAGE_SHIFT != 12 || blob->csb_hash_pageshift != 14 || cd == NULL || md == NULL ||
+ 	    md->cs_size == 0 || md->cs_size > CS_HASH_MAX_SIZE ||
+ 	    md->cs_digest_size > CS_HASH_MAX_SIZE || blob->csb_base_offset < 0 ||
+-	    (blob->csb_base_offset & PAGE_MASK) || blob->csb_hash_firstlevel_pageshift ||
+-	    ((ntohl(cd->version) >= CS_SUPPORTSSCATTER) && ntohl(cd->scatterOffset))) {
+-		return ENOTSUP;
+-	}
+-	limit = ntohl(cd->codeLimit);
+-	if (!limit || ((ntohl(cd->version) >= CS_SUPPORTSCODELIMIT64) &&
+-	    ntohll(cd->codeLimit64) && ntohll(cd->codeLimit64) != limit) ||
+-	    ntohl(cd->nCodeSlots) != ((limit + 16383) >> 14)) {
++	    (blob->csb_base_offset & PAGE_MASK) || blob->csb_hash_firstlevel_pageshift ||
++	    cs_native4k_check_cd(cd, &limit) != 0) {
+ 		return ENOTSUP;
+ 	}
+ 	count = (limit + PAGE_MASK) >> PAGE_SHIFT;
+@@ -6239,7 +6261,9 @@ cs_native4k_prepare_measured(vnode_t vp, struct cs_blob *blob, bool image_activa
+ 		return error;
+ 	}
+ 
+-	const uint64_t bytes = ntohl(blob->csb_cd->codeLimit);
++	const uint64_t bytes = (ntohl(blob->csb_cd->version) >= CS_SUPPORTSCODELIMIT64 &&
++	    ntohll(blob->csb_cd->codeLimit64)) ? ntohll(blob->csb_cd->codeLimit64) :
++	    (uint64_t)ntohl(blob->csb_cd->codeLimit);
+ 	struct cs_native4k_class *counts =
+ 	    &cs_native4k_classes[bytes > CS_NATIVE4K_UNCACHED ? 2 : (image_activation ? 0 : 1)];
+ 	os_atomic_inc(&counts->blobs, relaxed);
+@@ -6414,14 +6438,8 @@ cs_native4k_lazy_prepare(vnode_t vp, struct cs_blob *blob)
+ 	if (PAGE_SHIFT != 12 || blob->csb_hash_pageshift != 14 || cd == NULL || md == NULL ||
+ 	    md->cs_size == 0 || md->cs_size > CS_HASH_MAX_SIZE ||
+ 	    md->cs_digest_size > CS_HASH_MAX_SIZE || blob->csb_base_offset < 0 ||
+-	    (blob->csb_base_offset & PAGE_MASK) || blob->csb_hash_firstlevel_pageshift ||
+-	    ((ntohl(cd->version) >= CS_SUPPORTSSCATTER) && ntohl(cd->scatterOffset))) {
+-		return ENOTSUP;
+-	}
+-	limit = ntohl(cd->codeLimit);
+-	if (!limit || ((ntohl(cd->version) >= CS_SUPPORTSCODELIMIT64) &&
+-	    ntohll(cd->codeLimit64) && ntohll(cd->codeLimit64) != limit) ||
+-	    ntohl(cd->nCodeSlots) != ((limit + 16383) >> 14)) {
++	    (blob->csb_base_offset & PAGE_MASK) || blob->csb_hash_firstlevel_pageshift ||
++	    cs_native4k_check_cd(cd, &limit) != 0) {
+ 		return ENOTSUP;
+ 	}
+ 	if (md->cs_size > CS_LAZY_SLOT) {
