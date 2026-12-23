@@ -1,0 +1,221 @@
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -41,6 +41,7 @@
+ #include <sys/file.h>
+ #include <sys/file_internal.h>
+ #include <sys/kauth.h>
++#include <sys/mman.h>
+ #include <sys/mount.h>
+ #include <sys/msg.h>
+ #include <sys/proc.h>
+@@ -1987,3 +1988,22 @@ launch_constraint_data_get_launch_type(launch_constraint_data_t lcd)
+ {
+ 	return lcd->launch_type;
+ }
++
++bool
++cs_allow_anon_rx_protect(void)
++{
++	struct proc *p = current_proc();
++
++	if (p == NULL) {
++		return false;
++	}
++	if ((proc_getcsflags(p) & (CS_KILL | CS_HARD)) == 0) {
++		return true;
++	}
++#if CONFIG_MACF
++	if (mac_proc_check_map_anon(p, proc_ucred_unsafe(p), 0, 0, 0, MAP_JIT, NULL) == 0) {
++		return true;
++	}
++#endif /* CONFIG_MACF */
++	return false;
++}
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7661,7 +7661,7 @@ static TUNABLE_STR(native_deny_exec, 2048, "deny-exec",
+     "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,seputil,lskdd,fairplayd,"
+     "modelcatalogd,mediaanalysisd,photoanalysisd,spindump,tailspind,ReportMemoryException,"
+     "intelligenceflowd,intelligenceplatformd,intelligencecontextd,intelligencetasksd,"
+-    "siriknowledged,siriinferenced,PerfPowerServices,PerfPowerServicesExtended,BackgroundShortcutRunner,STExtractionService.privileged,softwareupdated,mobileassetd,Install-in-Progress,amsengagementd,SoftwareUpdateNotificationManager,assetsubscriptiond,assistantd,assistant_service,audiomxd,SiriTTSTrainingAgent,parsec-fbf,CacheDeleteExtension");
++    "siriknowledged,siriinferenced,PerfPowerServices,PerfPowerServicesExtended,BackgroundShortcutRunner,STExtractionService.privileged,softwareupdated,mobileassetd,Install-in-Progress,amsengagementd,SoftwareUpdateNotificationManager,assetsubscriptiond,assistantd,assistant_service,SiriTTSTrainingAgent,parsec-fbf,CacheDeleteExtension,/usr/libexec/wifip2pd,siriactionsd,sirittsd,SiriAUSP");
+ static bool
+ native_exec_denied(struct vnode *vp)
+ {
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -6101,6 +6101,34 @@ cs_native4k_pass_helper(void *parameter, __unused wait_result_t result)
+ 	thread_terminate(current_thread());
+ }
+ 
++static int
++cs_native4k_check_cd(const CS_CodeDirectory *cd, uint64_t *limit_out)
++{
++	if ((ntohl(cd->version) >= CS_SUPPORTSSCATTER) && ntohl(cd->scatterOffset)) {
++		const uint32_t sc_off = ntohl(cd->scatterOffset);
++		const uint32_t cd_len = ntohl(cd->length);
++		if (sc_off < offsetof(CS_CodeDirectory, scatterOffset) + sizeof(uint32_t) ||
++		    cd_len < sc_off || cd_len - sc_off < 2 * sizeof(SC_Scatter)) {
++			return ENOTSUP;
++		}
++		const SC_Scatter *sc = (const SC_Scatter *)((const uint8_t *)cd + sc_off);
++		if (ntohl(sc[0].count) == 0 || ntohl(sc[0].base) != 0 || ntohl(sc[1].count) != 0) {
++			return ENOTSUP;
++		}
++	}
++	const uint32_t lim32 = ntohl(cd->codeLimit);
++	const uint64_t lim64 = (ntohl(cd->version) >= CS_SUPPORTSCODELIMIT64) ? ntohll(cd->codeLimit64) : 0;
++	if (lim64 != 0 && lim32 != 0 && lim32 != UINT32_MAX && lim64 != (uint64_t)lim32) {
++		return ENOTSUP;
++	}
++	const uint64_t limit = lim64 ? lim64 : (uint64_t)lim32;
++	if (limit == 0 || (uint64_t)ntohl(cd->nCodeSlots) < ((limit + 16383ULL) >> 14)) {
++		return ENOTSUP;
++	}
++	*limit_out = limit;
++	return 0;
++}
++
+ __attribute__((noinline))
+ static int
+ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+@@ -6120,13 +6148,7 @@ cs_native4k_prepare(vnode_t vp, struct cs_blob *blob)
+ 	    md->cs_size == 0 || md->cs_size > CS_HASH_MAX_SIZE ||
+ 	    md->cs_digest_size > CS_HASH_MAX_SIZE || blob->csb_base_offset < 0 ||
+ 	    (blob->csb_base_offset & PAGE_MASK) || blob->csb_hash_firstlevel_pageshift ||
+-	    ((ntohl(cd->version) >= CS_SUPPORTSSCATTER) && ntohl(cd->scatterOffset))) {
+-		return ENOTSUP;
+-	}
+-	limit = ntohl(cd->codeLimit);
+-	if (!limit || ((ntohl(cd->version) >= CS_SUPPORTSCODELIMIT64) &&
+-	    ntohll(cd->codeLimit64) && ntohll(cd->codeLimit64) != limit) ||
+-	    ntohl(cd->nCodeSlots) != ((limit + 16383) >> 14)) {
++	    cs_native4k_check_cd(cd, &limit) != 0) {
+ 		return ENOTSUP;
+ 	}
+ 	count = (limit + PAGE_MASK) >> PAGE_SHIFT;
+@@ -6253,7 +6275,9 @@ cs_native4k_prepare_measured(vnode_t vp, struct cs_blob *blob, bool image_activa
+ 		return error;
+ 	}
+ 
+-	const uint64_t bytes = ntohl(blob->csb_cd->codeLimit);
++	const uint64_t bytes = (ntohl(blob->csb_cd->version) >= CS_SUPPORTSCODELIMIT64 &&
++	    ntohll(blob->csb_cd->codeLimit64)) ? ntohll(blob->csb_cd->codeLimit64) :
++	    (uint64_t)ntohl(blob->csb_cd->codeLimit);
+ 	struct cs_native4k_class *counts =
+ 	    &cs_native4k_classes[bytes > CS_NATIVE4K_UNCACHED ? 2 : (image_activation ? 0 : 1)];
+ 	os_atomic_inc(&counts->blobs, relaxed);
+@@ -6429,13 +6453,7 @@ cs_native4k_lazy_prepare(vnode_t vp, struct cs_blob *blob)
+ 	    md->cs_size == 0 || md->cs_size > CS_HASH_MAX_SIZE ||
+ 	    md->cs_digest_size > CS_HASH_MAX_SIZE || blob->csb_base_offset < 0 ||
+ 	    (blob->csb_base_offset & PAGE_MASK) || blob->csb_hash_firstlevel_pageshift ||
+-	    ((ntohl(cd->version) >= CS_SUPPORTSSCATTER) && ntohl(cd->scatterOffset))) {
+-		return ENOTSUP;
+-	}
+-	limit = ntohl(cd->codeLimit);
+-	if (!limit || ((ntohl(cd->version) >= CS_SUPPORTSCODELIMIT64) &&
+-	    ntohll(cd->codeLimit64) && ntohll(cd->codeLimit64) != limit) ||
+-	    ntohl(cd->nCodeSlots) != ((limit + 16383) >> 14)) {
++	    cs_native4k_check_cd(cd, &limit) != 0) {
+ 		return ENOTSUP;
+ 	}
+ 	if (md->cs_size > CS_LAZY_SLOT) {
+diff --git a/bsd/sys/codesign.h b/bsd/sys/codesign.h
+--- a/bsd/sys/codesign.h
++++ b/bsd/sys/codesign.h
+@@ -30,6 +30,9 @@
+ #define _SYS_CODESIGN_H_
+ 
+ #include <kern/cs_blobs.h>
++#ifdef XNU_KERNEL_PRIVATE
++#include <stdbool.h>
++#endif
+ 
+ /* MAC flags used by F_ADDFILESIGS_* */
+ #define MAC_VNODE_CHECK_DYLD_SIM 0x1   /* tells the MAC framework that dyld-sim is being loaded */
+@@ -214,6 +217,7 @@ int     cs_invalid_page(addr64_t vaddr, boolean_t *cs_killed);
+ void    cs_process_invalidated(struct proc *);
+ int     csproc_get_platform_path(struct proc *);
+ int     csproc_get_validation_category(struct proc *, unsigned int *);
++bool    cs_allow_anon_rx_protect(void);
+ 
+ #if !SECURE_KERNEL
+ extern int cs_enforcement_panic;
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -2978,7 +2978,9 @@ vm_fault_cs_check_violation(
+ {
+ #if !CODE_SIGNING_MONITOR
+ #pragma unused(caller_prot)
++#if !XNU_TARGET_OS_OSX
+ #pragma unused(fault_info)
++#endif /* !XNU_TARGET_OS_OSX */
+ #endif /* !CODE_SIGNING_MONITOR */
+ 
+ 	int             cs_enforcement_enabled;
+@@ -3108,6 +3110,12 @@ vm_fault_cs_check_violation(
+ 	     * code signing monitor is turned off, then this is a code-signing violation.
+ 	     */
+ 	    && !csm_enabled()
++#elif XNU_TARGET_OS_OSX
++	    && !(fault_info != NULL &&
++	    fault_info->fi_xnu_user_debug &&
++	    object->internal &&
++	    !object->code_signed &&
++	    !(prot & VM_PROT_WRITE))
+ #endif /* CODE_SIGNING_MONITOR */
+ 	    ) {
+ 		*cs_violation = TRUE;
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -6468,6 +6468,17 @@ vm_map_protect_core(
+ 		new_prot &= ~VM_PROT_COPY;
+ 	}
+ 
++#if !CODE_SIGNING_MONITOR && XNU_TARGET_OS_OSX
++	bool allow_anon_rx = false;
++	if (!set_max &&
++	    (new_prot & VM_PROT_EXECUTE) &&
++	    !(new_prot & VM_PROT_WRITE) &&
++	    original_map == current_map() &&
++	    original_map->pmap != kernel_pmap) {
++		allow_anon_rx = cs_allow_anon_rx_protect();
++	}
++#endif /* !CODE_SIGNING_MONITOR && XNU_TARGET_OS_OSX */
++
+ 	vmlp_range_event(original_map, start, end - start);
+ 
+ 	vm_map_ilk_lock(original_map);
+@@ -6600,6 +6611,19 @@ vm_map_protect_core(
+ 			}
+ #endif /* DEVELOPMENT || DEBUG */
+ 		}
++#elif XNU_TARGET_OS_OSX
++		if (entry->vme_xnu_user_debug && (entry->protection & VM_PROT_WRITE)) {
++			entry->vme_xnu_user_debug = FALSE;
++		} else if (allow_anon_rx &&
++		    !(old_prot & VM_PROT_EXECUTE) &&
++		    (entry->protection & VM_PROT_EXECUTE) &&
++		    !(entry->protection & VM_PROT_WRITE) &&
++		    !entry->is_sub_map &&
++		    VME_OBJECT(entry) != VM_OBJECT_NULL &&
++		    VME_OBJECT(entry)->internal &&
++		    !VME_OBJECT(entry)->code_signed) {
++			entry->vme_xnu_user_debug = TRUE;
++		}
+ #endif /* CODE_SIGNING_MONITOR */
+ 
+ 		/*
+@@ -6644,6 +6668,7 @@ vm_map_protect_core(
+ #if DEVELOPMENT || DEBUG
+ 			if (!(old_prot & VM_PROT_EXECUTE) &&
+ 			    (prot & VM_PROT_EXECUTE) &&
++			    !entry->vme_xnu_user_debug &&
+ 			    panic_on_unsigned_execute &&
+ 			    (proc_selfcsflags() & CS_KILL)) {
+ 				panic("vm_map_protect(%p,0x%llx,0x%llx) old=0x%x new=0x%x - <rdar://23770418> code-signing bypass?", cur_map, (uint64_t)entry->vme_start, (uint64_t)entry->vme_end, old_prot, prot);
