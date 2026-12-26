@@ -1,0 +1,421 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index ba14908..5e3924e 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7614,7 +7614,7 @@ static TUNABLE_STR(native_deny_exec, 2048, "deny-exec",
+     "modelcatalogd,mediaanalysisd,photoanalysisd,spindump,tailspind,ReportMemoryException,"
+     "duetexpertd,intelligenceflowd,intelligenceplatformd,intelligencecontextd,intelligencetasksd,"
+     "spotlightknowledged,spotlightknowledged.importer,spotlightknowledged.updater,"
+-    "siriknowledged,siriinferenced,knowledge-agent,PerfPowerServices,PerfPowerServicesExtended,coreduetd,BackgroundShortcutRunner,STExtractionService.privileged,softwareupdated,mobileassetd,Install-in-Progress,amsengagementd,SoftwareUpdateNotificationManager,assetsubscriptiond,assistantd,assistant_service,audiomxd,SiriTTSTrainingAgent,parsec-fbf");
++    "siriknowledged,siriinferenced,knowledge-agent,PerfPowerServices,PerfPowerServicesExtended,coreduetd,BackgroundShortcutRunner,STExtractionService.privileged,softwareupdated,mobileassetd,Install-in-Progress,amsengagementd,SoftwareUpdateNotificationManager,assetsubscriptiond,assistantd,assistant_service,audiomxd,SiriTTSTrainingAgent,parsec-fbf,CacheDeleteExtension");
+ static bool
+ native_exec_denied(struct vnode *vp)
+ {
+@@ -8377,6 +8377,14 @@ volatile dev_t native_owner_data_device = NODEV;
+ uint64_t native_owner_data_seed_base, native_owner_data_seed_size;
+ uint8_t native_owner_data_seed_sha256[32];
+ char native_owner_data_device_path[64];
++mount_t native_owner_data_mount = NULL;
++uint8_t native_owner_volgroup_uuid[16] = {0};
++char native_owner_system_dev_path[64] = {0};
++__attribute__((weak)) void
++native_owner_fixup_apfs_media_roles(const char *root_from __unused, const char *covered_from __unused,
++    const char *data_from __unused, const char *uuid_str __unused)
++{
++}
+ 
+ /* Boot-time read-only union views of owner-provided GPU addon content over sealed system directories, mounted after the Data mount and
+  * before launchd starts: the Adreno Metal plugin bundle over /System/Library/Extensions (the original Metal discovery loads
+@@ -8589,6 +8597,51 @@ native_gpu_addon_parents(proc_t p, user_addr_t scratch, const char *path)
+  * the read-only system volume; it is made a firmlink to /private/var/db/hardware-volume of the owner Data volume, as the system's
+  * own firmlinks reach Data, so the records persist with Data. Never fatal; the result is recorded.
+  */
++static int
++native_hex_nibble(char c)
++{
++	if (c >= '0' && c <= '9') return c - '0';
++	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++	return -1;
++}
++
++static bool
++native_parse_uuid_str(const char *s, uint8_t out[16])
++{
++	static const uint8_t offs[16] = {0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34};
++	if (!s || strlen(s) < 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-') {
++		return false;
++	}
++	for (size_t i = 0; i < 16; ++i) {
++		int hi = native_hex_nibble(s[offs[i]]);
++		int lo = native_hex_nibble(s[offs[i] + 1]);
++		if (hi < 0 || lo < 0) return false;
++		out[i] = (uint8_t)((hi << 4) | lo);
++	}
++	return true;
++}
++
++static int
++native_owner_mkdir_p(proc_t p, user_addr_t scratch, const char *dir_path)
++{
++	char buf[384];
++	size_t len = strlcpy(buf, dir_path, sizeof(buf));
++	if (len == 0 || len >= sizeof(buf)) return ENAMETOOLONG;
++	for (size_t i = sizeof("/System/Volumes/Data"); i <= len; ++i) {
++		if (buf[i] != '/' && buf[i] != '\0') continue;
++		char saved = buf[i];
++		buf[i] = '\0';
++		struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
++		int32_t result = 0;
++		int error = copyout(buf, request.path, i + 1);
++		if (!error) error = mkdir(p, &request, &result);
++		buf[i] = saved;
++		if (error && error != EEXIST) return error;
++	}
++	return 0;
++}
++
+ volatile int native_owner_hardware_volume_status = -1;
+ static int native_gpu_addon_parents(proc_t p, user_addr_t scratch, const char *path);
+ static void
+@@ -8596,6 +8649,9 @@ native_owner_macos_hardware_volume(proc_t p, user_addr_t scratch)
+ {
+ 	vnode_t source = NULLVP, target = NULLVP;
+ 	vfs_context_t ctx = vfs_context_current();
++	(void)native_owner_mkdir_p(p, scratch, "/System/Volumes/Data/private/var/MobileSoftwareUpdate/Hardware/Battery");
++	(void)native_owner_mkdir_p(p, scratch, "/System/Volumes/Data/private/var/install");
++	(void)native_owner_mkdir_p(p, scratch, "/System/Volumes/Data/Library/InstallerSandboxes");
+ 	int error = native_gpu_addon_parents(p, scratch, "/private/var/db/hardware-volume/.keep");
+ 	if (!error) error = vnode_lookup("/System/Volumes/Hardware", VNODE_LOOKUP_NOFOLLOW, &source, ctx);
+ 	if (!error) error = vnode_lookup("/private/var/db/hardware-volume", VNODE_LOOKUP_NOFOLLOW, &target, ctx);
+@@ -10051,6 +10107,18 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (!error) {
+ 		/* The root is the read-only system volume and its Data volume is mounted (kern_newsysctl.c). */
+ 		extern volatile int native_owner_rosv_state;
++		extern mount_t native_union_covered_root(mount_t mp);
++		native_owner_data_mount = data_mount;
++		(void)native_parse_uuid_str(XNU_OWNER_DATA_VOLUME_UUID, native_owner_volgroup_uuid);
++		if (rootvnode != NULL) {
++			mount_t rmp = rootvnode->v_mount;
++			mount_t cov = rmp ? native_union_covered_root(rmp) : NULL;
++			const char *rfrom = rmp ? vfs_statfs(rmp)->f_mntfromname : "";
++			const char *cfrom = cov ? vfs_statfs(cov)->f_mntfromname : "";
++			strlcpy(native_owner_system_dev_path, rfrom, sizeof(native_owner_system_dev_path));
++			native_owner_fixup_apfs_media_roles(native_owner_system_dev_path, cfrom,
++			    native_owner_data_device_path, XNU_OWNER_DATA_VOLUME_UUID);
++		}
+ 		native_owner_rosv_state = 2;
+ 	}
+ 	if (!error) native_owner_macos_hardware_volume(p, scratch);
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 5101081..81f2e99 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -246,6 +246,9 @@ extern mount_t native_union_identity(mount_t mp);
+  */
+ extern mount_t native_union_covered_root(mount_t mp);
+ extern bool native_union_covered_volname(mount_t mp, vfs_context_t ctx, char *buf, size_t len);
++extern mount_t native_owner_data_mount;
++extern bool native_is_root_system_mount(mount_t mp);
++extern bool native_is_installer_target_proc(void);
+ 
+ static mount_t
+ native_union_pack_top(mount_t mp, vnode_t vp)
+@@ -1146,6 +1149,22 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 		    native_union_covered_volname(mnt, ctx, vs.f_vol_name, MAXPATHLEN)) {
+ 			VFSATTR_SET_SUPPORTED(&vs, f_vol_name);
+ 		}
++		if (native_is_root_system_mount(mnt) && native_owner_data_mount != NULL) {
++			struct vfsstatfs *ds = &native_owner_data_mount->mnt_vfsstat;
++			if (ds->f_blocks > 0 && ds->f_bsize > 0) {
++				uint64_t rb = (VFSATTR_IS_SUPPORTED(&vs, f_bsize) && vs.f_bsize > 0) ? (uint64_t)vs.f_bsize : (uint64_t)ds->f_bsize;
++				uint64_t db = (uint64_t)ds->f_bsize;
++				uint64_t d_blocks = (rb == db) ? ds->f_blocks : (ds->f_blocks * db) / rb;
++				uint64_t d_bfree = (rb == db) ? ds->f_bfree : (ds->f_bfree * db) / rb;
++				uint64_t d_bavail = (rb == db) ? ds->f_bavail : (ds->f_bavail * db) / rb;
++				if (VFSATTR_IS_ACTIVE(&vs, f_blocks)) VFSATTR_RETURN(&vs, f_blocks, d_blocks);
++				if (VFSATTR_IS_ACTIVE(&vs, f_bfree)) VFSATTR_RETURN(&vs, f_bfree, d_bfree);
++				if (VFSATTR_IS_ACTIVE(&vs, f_bavail)) VFSATTR_RETURN(&vs, f_bavail, d_bavail);
++				if (VFSATTR_IS_ACTIVE(&vs, f_bused)) {
++					VFSATTR_RETURN(&vs, f_bused, d_blocks >= d_bfree ? d_blocks - d_bfree : 0);
++				}
++			}
++		}
+ #endif
+ 		/*
+ 		 * Did we ask for something the filesystem doesn't support?
+@@ -1624,7 +1643,13 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 		ab.actual.volattr |= ATTR_VOL_NAME;
+ 	}
+ 	if (alp->volattr & ATTR_VOL_MOUNTFLAGS) {
+-		ATTR_PACK_CAST(&ab, uint32_t, mnt->mnt_flag);
++		uint32_t mflags = mnt->mnt_flag;
++#if XNU_TARGET_OS_OSX
++		if (native_is_root_system_mount(mnt) && native_is_installer_target_proc()) {
++			mflags &= ~MNT_RDONLY;
++		}
++#endif
++		ATTR_PACK_CAST(&ab, uint32_t, mflags);
+ 		ab.actual.volattr |= ATTR_VOL_MOUNTFLAGS;
+ 	}
+ 	if (alp->volattr & ATTR_VOL_MOUNTEDDEVICE) {
+@@ -1666,6 +1691,13 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 		 */
+ 		vs.f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
+ 		vs.f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
++#if XNU_TARGET_OS_OSX
++		if (native_is_root_system_mount(mnt) ||
++		    (native_owner_data_mount != NULL && mnt == native_owner_data_mount)) {
++			vs.f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
++			vs.f_capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
++		}
++#endif
+ 
+ 		ATTR_PACK(&ab, vs.f_capabilities);
+ 		ab.actual.volattr |= ATTR_VOL_CAPABILITIES;
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 3e72cde..c706f2d 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3769,7 +3769,60 @@ statfs_internal(proc_t p, struct mount *mp, user_addr_t bufp)
+ extern uint32_t native_union_visflags(mount_t mp);   /* vfs_subr.c: MNT_ROOTFS for the root union */
+ #if XNU_TARGET_OS_OSX
+ extern mount_t native_union_identity(mount_t mp);
++extern mount_t native_union_covered_root(mount_t mp);
++extern mount_t native_owner_data_mount;
++extern uint8_t native_owner_volgroup_uuid[16];
++extern char native_owner_system_dev_path[64];
+ #define NATIVE_UNION_IDENTITY(mp) native_union_identity(mp)
++
++bool
++native_is_root_system_mount(mount_t mp)
++{
++	if (mp == NULL) return false;
++	if (rootvnode != NULL && mp == rootvnode->v_mount) return true;
++	return native_union_covered_root(mp) != NULL;
++}
++
++bool
++native_is_installer_target_proc(void)
++{
++	proc_t cp = current_proc();
++	const char *nm = cp ? proc_best_name(cp) : NULL;
++	if (nm == NULL) return false;
++	return strcmp(nm, "Installer") == 0 ||
++	    strcmp(nm, "installer") == 0 ||
++	    strcmp(nm, "DistributionHelper") == 0;
++}
++
++static bool
++native_volgroup_uuid_valid(void)
++{
++	uint8_t acc = 0;
++	for (size_t i = 0; i < 16; ++i) acc |= native_owner_volgroup_uuid[i];
++	return acc != 0;
++}
++
++static void
++native_delegate_root_space(struct mount *mp, uint32_t root_bsize,
++    uint64_t *blocks, uint64_t *bfree, uint64_t *bavail, uint64_t *files, uint64_t *ffree)
++{
++	if (!native_is_root_system_mount(mp) || native_owner_data_mount == NULL) return;
++	struct vfsstatfs *ds = &native_owner_data_mount->mnt_vfsstat;
++	if (ds->f_blocks == 0 || ds->f_bsize == 0) return;
++	uint64_t rb = root_bsize ? (uint64_t)root_bsize : (uint64_t)ds->f_bsize;
++	uint64_t db = (uint64_t)ds->f_bsize;
++	if (rb == db) {
++		*blocks = ds->f_blocks;
++		*bfree = ds->f_bfree;
++		*bavail = ds->f_bavail;
++	} else {
++		*blocks = (ds->f_blocks * db) / rb;
++		*bfree = (ds->f_bfree * db) / rb;
++		*bavail = (ds->f_bavail * db) / rb;
++	}
++	*files = ds->f_files;
++	*ffree = ds->f_ffree;
++}
+ #else
+ #define NATIVE_UNION_IDENTITY(mp) (mp)
+ #endif
+@@ -3853,6 +3906,10 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	sfs->f_bavail = vsfs->f_bavail;
+ 	sfs->f_files = vsfs->f_files;
+ 	sfs->f_ffree = vsfs->f_ffree;
++#if XNU_TARGET_OS_OSX
++	native_delegate_root_space(mp, sfs->f_bsize, &sfs->f_blocks, &sfs->f_bfree,
++	    &sfs->f_bavail, &sfs->f_files, &sfs->f_ffree);
++#endif
+ 	sfs->f_fsid = vsfs->f_fsid;
+ 	/*
+ 	 * The SystemOS volume is a union over the root volume, and an Apple device has their files on one system partition: BaseBoard's
+@@ -3868,6 +3925,11 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	sfs->f_owner = vsfs->f_owner;
+ 	sfs->f_type = mp->mnt_vtable->vfc_typenum;
+ 	sfs->f_flags = native_union_visflags(mp);
++#if XNU_TARGET_OS_OSX
++	if (native_is_root_system_mount(mp) && native_is_installer_target_proc()) {
++		sfs->f_flags &= ~MNT_RDONLY;
++	}
++#endif
+ 	sfs->f_fssubtype = vsfs->f_fssubtype;
+ 	sfs->f_flags_ext = vfs_getextflags(mp);
+ 	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
+@@ -13885,8 +13947,45 @@ unlock:
+ 			error = EINVAL;
+ 			goto outdrop;
+ 		}
+-		/* Invoke the filesystem-specific code */
++		/* Invoke the filesystem-specific code (with cross-container System+Data APFS group bridge on macOS) */
++#if XNU_TARGET_OS_OSX
++		{
++			mount_t vmp = vnode_mount(vp);
++			const bool is_sys = native_is_root_system_mount(vmp);
++			const bool is_dat = (native_owner_data_mount != NULL && vmp == native_owner_data_mount);
++			bool bridged = false;
++			if ((is_sys || is_dat) && data != NULL) {
++				if (cmd == 0x40024a6cUL && size == sizeof(uint16_t)) { /* APFSIOC_GET_VOLUME_ROLE */
++					*(uint16_t *)data = is_sys ? 0x0001U : 0x0040U;
++					error = 0;
++					bridged = true;
++				} else if (cmd == 0x40104a0dUL && size == 16 && native_volgroup_uuid_valid()) { /* APFSIOC_GET_VOL_GROUP_ID */
++					memcpy(data, native_owner_volgroup_uuid, 16);
++					error = 0;
++					bridged = true;
++				} else if (cmd == 0xc1044a50UL && size == 260) { /* APFSIOC_GET_DEV_BY_ROLE */
++					uint16_t want_role = 0;
++					memcpy(&want_role, (const char *)data + 2, sizeof(want_role));
++					if (want_role == 0x0040U && native_owner_data_mount != NULL) {
++						bzero((char *)data + 4, 256);
++						strlcpy((char *)data + 4, vfs_statfs(native_owner_data_mount)->f_mntfromname, 256);
++						error = 0;
++						bridged = true;
++					} else if (want_role == 0x0001U && native_owner_system_dev_path[0] != '\0') {
++						bzero((char *)data + 4, 256);
++						strlcpy((char *)data + 4, native_owner_system_dev_path, 256);
++						error = 0;
++						bridged = true;
++					}
++				}
++			}
++			if (!bridged) {
++				error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++			}
++		}
++#else
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++#endif
+ 	}
+ 	} /* end switch stmt */
+ 
+@@ -14727,11 +14826,21 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
+ 		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
+ 		sfs.f_iosize = (user64_long_t)sfsp->f_iosize;
+-		sfs.f_blocks = (user64_long_t)sfsp->f_blocks;
+-		sfs.f_bfree = (user64_long_t)sfsp->f_bfree;
+-		sfs.f_bavail = (user64_long_t)sfsp->f_bavail;
+-		sfs.f_files = (user64_long_t)sfsp->f_files;
+-		sfs.f_ffree = (user64_long_t)sfsp->f_ffree;
++		{
++			uint64_t d_blocks = sfsp->f_blocks, d_bfree = sfsp->f_bfree, d_bavail = sfsp->f_bavail;
++			uint64_t d_files = sfsp->f_files, d_ffree = sfsp->f_ffree;
++#if XNU_TARGET_OS_OSX
++			native_delegate_root_space(mp, sfsp->f_bsize, &d_blocks, &d_bfree, &d_bavail, &d_files, &d_ffree);
++			if (native_is_root_system_mount(mp) && native_is_installer_target_proc()) {
++				sfs.f_flags &= ~MNT_RDONLY;
++			}
++#endif
++			sfs.f_blocks = (user64_long_t)d_blocks;
++			sfs.f_bfree = (user64_long_t)d_bfree;
++			sfs.f_bavail = (user64_long_t)d_bavail;
++			sfs.f_files = (user64_long_t)d_files;
++			sfs.f_ffree = (user64_long_t)d_ffree;
++		}
+ 		sfs.f_fsid = sfsp->f_fsid;
+ 		sfs.f_owner = sfsp->f_owner;
+ 		vfs_getfstypename(mp, sfs.f_fstypename, MFSNAMELEN);
+diff --git a/iokit/Kernel/IONVRAM.cpp b/iokit/Kernel/IONVRAM.cpp
+index 89d9702..bdd1458 100644
+--- a/iokit/Kernel/IONVRAM.cpp
++++ b/iokit/Kernel/IONVRAM.cpp
+@@ -634,6 +634,7 @@ verifyPermission(IONVRAMOperation op, const uuid_t varGuid, const char *varName,
+ 	VariablePermission perm;
+ 	bool kernel, varEntitled, writeEntitled = false, readEntitled = false, allowList, systemGuid = false, systemEntitled = false, systemInternalEntitled = false, systemAllow, systemReadHiddenAllow = false;
+ 	bool admin = false;
++	bool batteryHealthAllow = false;
+ 	bool ok = false;
+ 
+ 	if (verifyVarEntitlement(varGuid, varName, op, systemActive, &varEntitled, log) == false) {
+@@ -655,11 +656,6 @@ verifyPermission(IONVRAMOperation op, const uuid_t varGuid, const char *varName,
+ 		goto exit;
+ 	}
+ 
+-	if (perm.Bits.InternalOnly && !gInternalBuild) {
+-		DEBUG_INFO_IF(log, "InternalOnly access for %s, gInternalBuild=%d\n", varName, gInternalBuild);
+-		goto exit;
+-	}
+-
+ 	allowList              = variableInAllowList(varName);
+ 	systemGuid             = uuid_compare(varGuid, gAppleSystemVariableGuid) == 0;
+ 	admin                  = IOUserClient::clientHasPrivilege(current_task(), kIONVRAMPrivilege) == kIOReturnSuccess;
+@@ -668,8 +664,15 @@ verifyPermission(IONVRAMOperation op, const uuid_t varGuid, const char *varName,
+ 	systemEntitled         = IOCurrentTaskHasEntitlement(kIONVRAMSystemAllowKey);
+ 	systemInternalEntitled = IOCurrentTaskHasEntitlement(kIONVRAMSystemInternalAllowKey);
+ 	systemReadHiddenAllow  = IOCurrentTaskHasEntitlement(kIONVRAMSystemHiddenAllowKey);
++	batteryHealthAllow     = (varName != nullptr && strncmp(varName, "battery-health", 14) == 0 &&
++	    (admin || writeEntitled || systemInternalEntitled));
++
++	if (perm.Bits.InternalOnly && !gInternalBuild && !batteryHealthAllow) {
++		DEBUG_INFO_IF(log, "InternalOnly access for %s, gInternalBuild=%d\n", varName, gInternalBuild);
++		goto exit;
++	}
+ 
+-	systemAllow = systemEntitled || (systemInternalEntitled && gInternalBuild) || kernel;
++	systemAllow = systemEntitled || (systemInternalEntitled && gInternalBuild) || batteryHealthAllow || kernel;
+ 
+ 	switch (op) {
+ 	case kIONVRAMOperationRead:
+@@ -1427,8 +1430,9 @@ IODTNVRAM::init(IORegistryEntry *old, const IORegistryPlane *plane)
+ 	DEBUG_INFO("gInternalBuild = %d\n", gInternalBuild);
+ 
+ 	// Clear the IORegistryEntry property table
+-	dict =  OSDictionary::withCapacity(1);
++	dict = OSDictionary::withCapacity(2);
+ 	require(dict != nullptr, fail);
++	dict->setObject("NativeSandboxGrantSetProperties", kOSBooleanTrue);
+ 
+ 	setPropertyTable(dict.get());
+ 	dict.reset();
+diff --git a/iokit/Kernel/IONVRAMCHRPHandler.cpp b/iokit/Kernel/IONVRAMCHRPHandler.cpp
+index 0e41b8f..ec1e842 100644
+--- a/iokit/Kernel/IONVRAMCHRPHandler.cpp
++++ b/iokit/Kernel/IONVRAMCHRPHandler.cpp
+@@ -325,7 +325,8 @@ exit:
+ }
+ 
+ IONVRAMCHRPHandler::IONVRAMCHRPHandler() :
+-	_commonPartitionSize(0x800)
++	_commonPartitionSize(0x800),
++	_systemPartitionSize(0x800)
+ {
+ }
+ 
+@@ -777,7 +778,7 @@ IONVRAMCHRPHandler::setVariableInternal(const uuid_t varGuid, const char *variab
+ 		DEBUG_INFO("setting %s, systemVar=%d, existingSize=%u, newSize=%u\n", canonicalKey.get()->getCStringNoCopy(), systemVar, existingSize, newSize);
+ 
+ 		if (systemVar) {
+-			if ((newSize + _systemUsed - existingSize) > _systemPartitionSize) {
++			if (_nvramController != nullptr && (newSize + _systemUsed - existingSize) > _systemPartitionSize) {
+ 				DEBUG_ERROR("No space left in system partition, need=%#x, _systemUsed=%#x, _systemPartitionSize=%#x\n",
+ 				    newSize, _systemUsed, _systemPartitionSize);
+ 				return kIOReturnNoSpace;
+@@ -785,7 +786,7 @@ IONVRAMCHRPHandler::setVariableInternal(const uuid_t varGuid, const char *variab
+ 				_systemUsed = _systemUsed + newSize - existingSize;
+ 			}
+ 		} else {
+-			if ((newSize + _commonUsed - existingSize) > _commonPartitionSize) {
++			if (_nvramController != nullptr && (newSize + _commonUsed - existingSize) > _commonPartitionSize) {
+ 				DEBUG_ERROR("No space left in common partition, need=%#x, _commonUsed=%#x, _commonPartitionSize=%#x\n",
+ 				    newSize, _commonUsed, _commonPartitionSize);
+ 				return kIOReturnNoSpace;
