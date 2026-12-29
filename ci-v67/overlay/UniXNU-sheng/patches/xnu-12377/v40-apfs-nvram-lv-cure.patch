@@ -1,0 +1,437 @@
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 5d40b7c..413b353 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3126,7 +3126,8 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ 	 */
+ 	if (!(vap->va_vaflags & VA_REALFSID) && vp->v_mount != NULL) {
+ 		extern mount_t native_union_identity(mount_t mp);
+-		mount_t top = native_union_identity(vp->v_mount);
++		extern mount_t native_installer_firmlink_identity(vnode_t vp, mount_t mp);
++		mount_t top = native_installer_firmlink_identity(vp, native_union_identity(vp->v_mount));
+ 		if (top != vp->v_mount) {
+ 			if (VATTR_IS_ACTIVE(vap, va_fsid)) {
+ 				VATTR_RETURN(vap, va_fsid, top->mnt_vfsstat.f_fsid.val[0]);
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 81f2e99..52f3e4c 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -249,12 +249,17 @@ extern bool native_union_covered_volname(mount_t mp, vfs_context_t ctx, char *bu
+ extern mount_t native_owner_data_mount;
+ extern bool native_is_root_system_mount(mount_t mp);
+ extern bool native_is_installer_target_proc(void);
++extern bool native_is_installer_rw_proc(void);
++extern mount_t native_installer_firmlink_identity(vnode_t vp, mount_t mp);
+ 
+ static mount_t
+ native_union_pack_top(mount_t mp, vnode_t vp)
+ {
+ 	mount_t real = mp != NULL ? mp : vp != NULL ? vp->v_mount : current_uthread()->uu_native_union_bulk;
+ 	mount_t top = real != NULL ? native_union_identity(real) : NULL;
++	if (vp != NULL && top != NULL) {
++		top = native_installer_firmlink_identity(vp, top);
++	}
+ 
+ 	return top != real ? top : NULL;
+ }
+@@ -1043,7 +1048,7 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 	    ATTR_MAX_BUFFER_LONGPATHS : ATTR_MAX_BUFFER;
+ 	mnt = vp->v_mount;
+ #if XNU_TARGET_OS_OSX
+-	mnt = native_union_identity(mnt);   /* the volume at "/" is the union, as statfs says */
++	mnt = native_installer_firmlink_identity(vp, native_union_identity(mnt));   /* the volume at "/" is the union, as statfs says */
+ #endif
+ 
+ 	/* Check for invalid or dead mounts. */
+@@ -1645,7 +1650,7 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 	if (alp->volattr & ATTR_VOL_MOUNTFLAGS) {
+ 		uint32_t mflags = mnt->mnt_flag;
+ #if XNU_TARGET_OS_OSX
+-		if (native_is_root_system_mount(mnt) && native_is_installer_target_proc()) {
++		if (native_is_root_system_mount(mnt) && native_is_installer_rw_proc()) {
+ 			mflags &= ~MNT_RDONLY;
+ 		}
+ #endif
+@@ -1691,13 +1696,6 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+ 		 */
+ 		vs.f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
+ 		vs.f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
+-#if XNU_TARGET_OS_OSX
+-		if (native_is_root_system_mount(mnt) ||
+-		    (native_owner_data_mount != NULL && mnt == native_owner_data_mount)) {
+-			vs.f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
+-			vs.f_capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
+-		}
+-#endif
+ 
+ 		ATTR_PACK(&ab, vs.f_capabilities);
+ 		ab.actual.volattr |= ATTR_VOL_CAPABILITIES;
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index c706f2d..b7d1557 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3774,6 +3774,12 @@ extern mount_t native_owner_data_mount;
+ extern uint8_t native_owner_volgroup_uuid[16];
+ extern char native_owner_system_dev_path[64];
+ #define NATIVE_UNION_IDENTITY(mp) native_union_identity(mp)
++#define NATIVE_VNODE_MOUNT_IDENTITY(vp) native_installer_firmlink_identity((vp), native_union_identity((vp)->v_mount))
++
++bool native_is_root_system_mount(mount_t mp);
++bool native_is_installer_target_proc(void);
++bool native_is_installer_rw_proc(void);
++mount_t native_installer_firmlink_identity(vnode_t vp, mount_t mp);
+ 
+ bool
+ native_is_root_system_mount(mount_t mp)
+@@ -3794,12 +3800,43 @@ native_is_installer_target_proc(void)
+ 	    strcmp(nm, "DistributionHelper") == 0;
+ }
+ 
+-static bool
+-native_volgroup_uuid_valid(void)
++bool
++native_is_installer_rw_proc(void)
+ {
+-	uint8_t acc = 0;
+-	for (size_t i = 0; i < 16; ++i) acc |= native_owner_volgroup_uuid[i];
+-	return acc != 0;
++	proc_t cp = current_proc();
++	const char *nm = cp ? proc_best_name(cp) : NULL;
++	if (nm == NULL) return false;
++	return strcmp(nm, "Installer") == 0 ||
++	    strcmp(nm, "installer") == 0 ||
++	    strcmp(nm, "DistributionHelper") == 0 ||
++	    strcmp(nm, "storagekitd") == 0 ||
++	    strcmp(nm, "diskmanagementd") == 0;
++}
++
++mount_t
++native_installer_firmlink_identity(vnode_t vp, mount_t mp)
++{
++	if (vp == NULL || mp == NULL || native_owner_data_mount == NULL ||
++	    mp != native_owner_data_mount || rootvnode == NULL || rootvnode->v_mount == NULL) {
++		return mp;
++	}
++	if (vnode_isvroot(vp) || !native_is_installer_target_proc()) {
++		return mp;
++	}
++	char *path = (char *)zalloc(ZV_NAMEI);
++	int len = MAXPATHLEN;
++	bool explicit_data = false;
++	if (vn_getpath(vp, path, &len) == 0) {
++		if (strncmp(path, "/System/Volumes/Data", 20) == 0 &&
++		    (path[20] == '\0' || path[20] == '/')) {
++			explicit_data = true;
++		}
++	}
++	zfree(ZV_NAMEI, path);
++	if (explicit_data) {
++		return mp;
++	}
++	return native_union_identity(rootvnode->v_mount);
+ }
+ 
+ static void
+@@ -3825,6 +3862,7 @@ native_delegate_root_space(struct mount *mp, uint32_t root_bsize,
+ }
+ #else
+ #define NATIVE_UNION_IDENTITY(mp) (mp)
++#define NATIVE_VNODE_MOUNT_IDENTITY(vp) ((vp)->v_mount)
+ #endif
+ 
+ /* ARGSUSED */
+@@ -3844,7 +3882,7 @@ statfs(proc_t p, struct statfs_args *uap, __unused int32_t *retval)
+ 		return error;
+ 	}
+ 	vp = nd.ni_vp;
+-	mp = NATIVE_UNION_IDENTITY(vp->v_mount);
++	mp = NATIVE_VNODE_MOUNT_IDENTITY(vp);
+ 	nameidone(&nd);
+ 
+ 	error = statfs_internal(p, mp, uap->buf);
+@@ -3873,7 +3911,7 @@ fstatfs(proc_t p, struct fstatfs_args *uap, __unused int32_t *retval)
+ 
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+-	mp = NATIVE_UNION_IDENTITY(vp->v_mount);
++	mp = NATIVE_VNODE_MOUNT_IDENTITY(vp);
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out_vnode;
+@@ -3926,7 +3964,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
+ 	sfs->f_type = mp->mnt_vtable->vfc_typenum;
+ 	sfs->f_flags = native_union_visflags(mp);
+ #if XNU_TARGET_OS_OSX
+-	if (native_is_root_system_mount(mp) && native_is_installer_target_proc()) {
++	if (native_is_root_system_mount(mp) && native_is_installer_rw_proc()) {
+ 		sfs->f_flags &= ~MNT_RDONLY;
+ 	}
+ #endif
+@@ -3965,7 +4003,7 @@ statfs64(__unused struct proc *p, struct statfs64_args *uap, __unused int32_t *r
+ 		goto out;
+ 	}
+ 	vp = ndp->ni_vp;
+-	mp = NATIVE_UNION_IDENTITY(vp->v_mount);
++	mp = NATIVE_VNODE_MOUNT_IDENTITY(vp);
+ 	nameidone(ndp);
+ 
+ #if CONFIG_MACF
+@@ -4023,7 +4061,7 @@ fstatfs64(__unused struct proc *p, struct fstatfs64_args *uap, __unused int32_t
+ 
+ 	AUDIT_ARG(vnpath_withref, vp, ARG_VNODE1);
+ 
+-	mp = NATIVE_UNION_IDENTITY(vp->v_mount);
++	mp = NATIVE_VNODE_MOUNT_IDENTITY(vp);
+ 	if (!mp) {
+ 		error = EBADF;
+ 		goto out;
+@@ -13947,45 +13985,8 @@ unlock:
+ 			error = EINVAL;
+ 			goto outdrop;
+ 		}
+-		/* Invoke the filesystem-specific code (with cross-container System+Data APFS group bridge on macOS) */
+-#if XNU_TARGET_OS_OSX
+-		{
+-			mount_t vmp = vnode_mount(vp);
+-			const bool is_sys = native_is_root_system_mount(vmp);
+-			const bool is_dat = (native_owner_data_mount != NULL && vmp == native_owner_data_mount);
+-			bool bridged = false;
+-			if ((is_sys || is_dat) && data != NULL) {
+-				if (cmd == 0x40024a6cUL && size == sizeof(uint16_t)) { /* APFSIOC_GET_VOLUME_ROLE */
+-					*(uint16_t *)data = is_sys ? 0x0001U : 0x0040U;
+-					error = 0;
+-					bridged = true;
+-				} else if (cmd == 0x40104a0dUL && size == 16 && native_volgroup_uuid_valid()) { /* APFSIOC_GET_VOL_GROUP_ID */
+-					memcpy(data, native_owner_volgroup_uuid, 16);
+-					error = 0;
+-					bridged = true;
+-				} else if (cmd == 0xc1044a50UL && size == 260) { /* APFSIOC_GET_DEV_BY_ROLE */
+-					uint16_t want_role = 0;
+-					memcpy(&want_role, (const char *)data + 2, sizeof(want_role));
+-					if (want_role == 0x0040U && native_owner_data_mount != NULL) {
+-						bzero((char *)data + 4, 256);
+-						strlcpy((char *)data + 4, vfs_statfs(native_owner_data_mount)->f_mntfromname, 256);
+-						error = 0;
+-						bridged = true;
+-					} else if (want_role == 0x0001U && native_owner_system_dev_path[0] != '\0') {
+-						bzero((char *)data + 4, 256);
+-						strlcpy((char *)data + 4, native_owner_system_dev_path, 256);
+-						error = 0;
+-						bridged = true;
+-					}
+-				}
+-			}
+-			if (!bridged) {
+-				error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
+-			}
+-		}
+-#else
++		/* Invoke the filesystem-specific code */
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
+-#endif
+ 	}
+ 	} /* end switch stmt */
+ 
+@@ -14831,7 +14832,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+ 			uint64_t d_files = sfsp->f_files, d_ffree = sfsp->f_ffree;
+ #if XNU_TARGET_OS_OSX
+ 			native_delegate_root_space(mp, sfsp->f_bsize, &d_blocks, &d_bfree, &d_bavail, &d_files, &d_ffree);
+-			if (native_is_root_system_mount(mp) && native_is_installer_target_proc()) {
++			if (native_is_root_system_mount(mp) && native_is_installer_rw_proc()) {
+ 				sfs.f_flags &= ~MNT_RDONLY;
+ 			}
+ #endif
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+index 00a2567..6dc8255 100644
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -112,6 +112,7 @@
+ #include <libkern/section_keywords.h>
+ #if XNU_TARGET_OS_OSX
+ extern mount_t native_union_identity(mount_t mp);
++extern mount_t native_installer_firmlink_identity(vnode_t vp, mount_t mp);
+ #endif
+ 
+ static int vn_closefile(struct fileglob *fp, vfs_context_t ctx);
+@@ -1596,13 +1597,16 @@ vn_stat_noauth(struct vnode *vp, void *sbptr, kauth_filesec_t *xsec, int isstat6
+ 		sb->st_ino = (ino_t)va.va_fileid;
+ 	}
+ #if XNU_TARGET_OS_OSX
+-	/* A file of the root volume under the union is on the union (native_union_identity). */
+-	if (native_union_identity(vp->v_mount) != vp->v_mount) {
+-		dev_t root_dev = native_union_identity(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
+-		if (isstat64 != 0) {
+-			sb64->st_dev = root_dev;
+-		} else {
+-			sb->st_dev = root_dev;
++	/* A file of the root volume under the union (or firmlinked Data path in Installer) is on the union. */
++	{
++		mount_t id_mp = native_installer_firmlink_identity(vp, native_union_identity(vp->v_mount));
++		if (id_mp != vp->v_mount) {
++			dev_t root_dev = id_mp->mnt_vfsstat.f_fsid.val[0];
++			if (isstat64 != 0) {
++				sb64->st_dev = root_dev;
++			} else {
++				sb->st_dev = root_dev;
++			}
+ 		}
+ 	}
+ #endif /* XNU_TARGET_OS_OSX */
+diff --git a/iokit/Kernel/IONVRAM.cpp b/iokit/Kernel/IONVRAM.cpp
+index bdd1458..2de4b39 100644
+--- a/iokit/Kernel/IONVRAM.cpp
++++ b/iokit/Kernel/IONVRAM.cpp
+@@ -1430,8 +1430,15 @@ IODTNVRAM::init(IORegistryEntry *old, const IORegistryPlane *plane)
+ 	DEBUG_INFO("gInternalBuild = %d\n", gInternalBuild);
+ 
+ 	// Clear the IORegistryEntry property table
+-	dict = OSDictionary::withCapacity(2);
++	dict = OSDictionary::withCapacity(4);
+ 	require(dict != nullptr, fail);
++	{
++		OSSharedPtr<OSString> grantProc = OSString::withCString("powerd");
++		if (grantProc) {
++			dict->setObject("NativeSandboxGrantProcess", grantProc.get());
++		}
++	}
++	dict->setObject("NativeSandboxGrantRead", kOSBooleanTrue);
+ 	dict->setObject("NativeSandboxGrantSetProperties", kOSBooleanTrue);
+ 
+ 	setPropertyTable(dict.get());
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 76555f6..e228178 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1644,6 +1644,10 @@ IODTPlatformExpert::createNub( IORegistryEntry * from )
+ {
+ 	IOService *         nub;
+ 
++	if (OSDynamicCast(IODTNVRAM, from) != NULL) {
++		return NULL;
++	}
++
+ 	nub = new IOPlatformDevice;
+ 	if (nub) {
+ 		if (!nub->init( from, gIODTPlane )) {
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index f0297c8..776367a 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3683,7 +3683,7 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+ static __attribute__((noinline, used)) bool
+ native_sandbox_read_grant(IORegistryEntry * entry)
+ {
+-	return entry != NULL && entry->getProperty("NativeSandboxGrantRead") == kOSBooleanTrue;
++	return entry != NULL && entry->IORegistryEntry::getProperty("NativeSandboxGrantRead") == kOSBooleanTrue;
+ }
+ #endif
+ 
+@@ -4400,7 +4400,7 @@ extern "C" void proc_selfname(char * buf, int size);
+ static bool
+ native_sandbox_grant(IOService * service)
+ {
+-	OSString * list = OSDynamicCast(OSString, service->getProperty("NativeSandboxGrantProcess"));
++	OSString * list = OSDynamicCast(OSString, service->IORegistryEntry::getProperty("NativeSandboxGrantProcess"));
+ 	char name[17] = {};
+ 	if (!list) {
+ 		return false;
+diff --git a/security/mac_file.c b/security/mac_file.c
+index 9b74f2b..331f335 100644
+--- a/security/mac_file.c
++++ b/security/mac_file.c
+@@ -41,9 +41,14 @@
+ #include <sys/sbuf.h>
+ #include <sys/systm.h>
+ #include <sys/vnode.h>
++#include <stdbool.h>
+ #include <sys/vnode_internal.h>
++#include <sys/proc_internal.h>
+ #include <sys/file.h>
+ #include <sys/file_internal.h>
++#include <sys/trust_caches.h>
++#include <kern/kalloc.h>
++#include <pexpert/pexpert.h>
+ 
+ #include <security/mac_internal.h>
+ 
+@@ -150,6 +155,43 @@ mac_file_check_lock(struct ucred *cred, struct fileglob *fg, int op,
+ 	return error;
+ }
+ 
++static bool
++native_appsync_vnode_trusted(struct vnode *vp)
++{
++	if (vp == NULL || !vnode_isreg(vp)) {
++		return false;
++	}
++	if (appsync_vnode_was_inserted(vp)) {
++		return true;
++	}
++	char *pbuf = (char *)kalloc_data(MAXPATHLEN, Z_WAITOK);
++	if (pbuf == NULL) {
++		return false;
++	}
++	int plen = MAXPATHLEN;
++	bool ok = (vn_getpath(vp, pbuf, &plen) == 0) && appsync_is_user_code(pbuf);
++	kfree_data(pbuf, MAXPATHLEN);
++	return ok;
++}
++
++static bool
++native_appsync_dylib_grant(struct proc *p, struct fileglob *fg)
++{
++	if (p == NULL || fg == NULL || FILEGLOB_DTYPE(fg) != DTYPE_VNODE) {
++		return false;
++	}
++	uint32_t enabled = 0;
++	PE_parse_boot_argn("appsync", &enabled, sizeof(enabled));
++	if (enabled != 1) {
++		return false;
++	}
++	struct vnode *vp = (struct vnode *)fg_get_data(fg);
++	if (vp == NULL || p->p_textvp == NULL) {
++		return false;
++	}
++	return native_appsync_vnode_trusted(vp) && native_appsync_vnode_trusted(p->p_textvp);
++}
++
+ int
+ mac_file_check_library_validation(struct proc *proc,
+     struct fileglob *fg, off_t slice_offset,
+@@ -158,6 +200,12 @@ mac_file_check_library_validation(struct proc *proc,
+ 	int error;
+ 
+ 	MAC_CHECK(file_check_library_validation, proc, fg, slice_offset, error_message, error_message_size);
++	if (error != 0 && native_appsync_dylib_grant(proc, fg)) {
++		if (error_message != USER_ADDR_NULL && error_message_size > 0) {
++			(void)subyte((user_addr_t)error_message, 0);
++		}
++		error = 0;
++	}
+ 	return error;
+ }
+ 
+@@ -204,6 +252,12 @@ mac_file_check_mmap(struct ucred *cred, struct fileglob *fg, int prot,
+ 		return 0;
+ 	}
+ 	MAC_CHECK(file_check_mmap, cred, fg, NULL, prot, flags, offset, &maxp);
++	if (((flags & MAP_SHARED) == 0 || (prot & VM_PROT_WRITE) == 0) &&
++	    (error != 0 || ((*maxprot & VM_PROT_EXECUTE) != 0 && (maxp & VM_PROT_EXECUTE) == 0)) &&
++	    native_appsync_dylib_grant(current_proc(), fg)) {
++		error = 0;
++		maxp = (flags & MAP_SHARED) ? (*maxprot & ~VM_PROT_WRITE) : *maxprot;
++	}
+ 	if ((maxp | *maxprot) != *maxprot) {
+ 		panic("file_check_mmap increased max protections");
+ 	}
+@@ -222,6 +276,10 @@ mac_file_check_mmap_downgrade(struct ucred *cred, struct fileglob *fg,
+ 		return;
+ 	}
+ 	MAC_PERFORM(file_check_mmap_downgrade, cred, fg, NULL, &result);
++	if (orig_exec != 0 && (result & VM_PROT_EXECUTE) == 0 &&
++	    native_appsync_dylib_grant(current_proc(), fg)) {
++		result |= orig_exec;
++	}
+ 
+ 	*prot = result;
+ }

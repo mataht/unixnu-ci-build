@@ -1,0 +1,54 @@
+--- a/mac.c
++++ b/mac.c
+@@ -9818,6 +9818,21 @@
+ 
+ 	cancel_delayed_work_sync(&ar->scan.timeout);
+ 	wiphy_work_cancel(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.vdev_clean_wk);
++	spin_lock_bh(&ar->data_lock);
++	if (ar->scan.state != ATH12K_SCAN_IDLE) {
++		ar->scan.arvif = NULL;
++		if (!ar->scan.is_roc) {
++			struct cfg80211_scan_info info = {
++				.aborted = true,
++			};
++
++			ath12k_mac_scan_send_complete(ar, &info);
++		}
++		ar->scan.state = ATH12K_SCAN_IDLE;
++		ar->scan_channel = NULL;
++		ar->scan.roc_freq = 0;
++	}
++	spin_unlock_bh(&ar->data_lock);
+ 	cancel_work_sync(&ar->regd_channel_update_work);
+ 	cancel_work_sync(&ar->regd_update_work);
+ 	cancel_work_sync(&ar->ab->rfkill_work);
+@@ -12200,9 +12215,27 @@
+ 		ar->state_11d = ATH12K_11D_PREPARING;
+ 	}
+ 
+-	if (ar->scan.arvif == arvif && ar->scan.state == ATH12K_SCAN_RUNNING) {
+-		ath12k_scan_abort(ar);
++	if (ar->scan.arvif == arvif && ar->scan.state != ATH12K_SCAN_IDLE) {
++		if (ar->scan.state == ATH12K_SCAN_RUNNING)
++			ath12k_scan_abort(ar);
++		spin_lock_bh(&ar->data_lock);
+ 		ar->scan.arvif = NULL;
++		spin_unlock_bh(&ar->data_lock);
++		wiphy_work_flush(hw->wiphy, &ar->scan.vdev_clean_wk);
++		spin_lock_bh(&ar->data_lock);
++		if (ar->scan.state != ATH12K_SCAN_IDLE) {
++			if (!ar->scan.is_roc) {
++				struct cfg80211_scan_info info = {
++					.aborted = true,
++				};
++
++				ath12k_mac_scan_send_complete(ar, &info);
++			}
++			ar->scan.state = ATH12K_SCAN_IDLE;
++			ar->scan_channel = NULL;
++			ar->scan.roc_freq = 0;
++		}
++		spin_unlock_bh(&ar->data_lock);
+ 	}
+ }
+ EXPORT_SYMBOL(ath12k_mac_op_unassign_vif_chanctx);
